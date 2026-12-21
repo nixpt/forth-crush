@@ -1,0 +1,155 @@
+// test_forth.crush -- unit tests for src/forth.crush
+// run: crush-run run -L src --max-steps unlimited tests/test_forth.crush < /dev/null
+import forth { forth, exec, run, run_with, eval, words }
+
+fn eq(actual, expected, msg) {
+    if actual != expected {
+        throw "FAIL: " + msg + " -- expected " + json.stringify(expected) + ", got " + json.stringify(actual)
+    }
+}
+
+fn out(src) {
+    return eval(src)
+}
+
+fn stack(src) {
+    let r = run(src)
+    if !r["ok"] {
+        throw "FAIL: " + src + " -- " + r["error"]
+    }
+    return r["stack"]
+}
+
+fn err(src) {
+    let r = run(src)
+    if r["ok"] {
+        throw "FAIL: expected an error from " + src
+    }
+    return r["error"]
+}
+
+fn main() {
+    // the five programs from the awesome-crush demo, in standard Forth output
+    eq(out("3 4 + dup * .s ."), "<1> 49 49 ", "stack arithmetic")
+    eq(out("0 1 10 0 do dup . swap over + loop"), "1 1 2 3 5 8 13 21 34 55 ", "fibonacci")
+    eq(out("1 8 1 do i * loop ."), "5040 ", "7!")
+    let fb = ": fizz ( n -- ) dup 15 mod 0= if drop .\" FizzBuzz\" else dup 3 mod 0= if drop .\" Fizz\" else dup 5 mod 0= if drop .\" Buzz\" else . then then then ; 16 1 do i fizz space loop"
+    let fb_out = "1  2  Fizz 4  Buzz Fizz 7  8  Fizz Buzz 11  Fizz 13  14  FizzBuzz "
+    eq(out(fb), fb_out, "fizzbuzz")
+    eq(out("100 6 / . 5 3 - . 7 3 < . 5 5 <> . 1 2 3 rot . . . 7 3 > . -5 3 + ."), "16 2 0 0 1 3 2 -1 -2 ", "wordset smoke test")
+    eq(out("16 1 do i 15 mod 0 = if .\"FizzBuzz\" then loop"), "FizzBuzz", "one-word .\"text\" form")
+
+    // arithmetic
+    eq(stack("7 2 / 7 2 mod 7 2 /mod"), [3, 1, 1, 3], "/ mod /mod")
+    eq(stack("-7 2 /"), [-3], "/ truncates")
+    eq(stack("5 negate 3 abs -4 abs"), [-5, 3, 4], "negate abs")
+    eq(stack("3 9 min 3 9 max"), [3, 9], "min max")
+    eq(stack("5 1+ 5 1- 5 2* 5 2/ -5 2/"), [6, 4, 10, 2, -3], "1+ 1- 2* 2/")
+
+    // stack words
+    eq(stack("1 2 swap"), [2, 1], "swap")
+    eq(stack("1 2 over"), [1, 2, 1], "over")
+    eq(stack("1 2 3 rot"), [2, 3, 1], "rot")
+    eq(stack("1 2 3 -rot"), [3, 1, 2], "-rot")
+    eq(stack("1 2 nip"), [2], "nip")
+    eq(stack("1 2 tuck"), [2, 1, 2], "tuck")
+    eq(stack("1 2 2dup"), [1, 2, 1, 2], "2dup")
+    eq(stack("1 2 3 2drop"), [1], "2drop")
+    eq(stack("1 2 3 4 2swap"), [3, 4, 1, 2], "2swap")
+    eq(stack("1 2 3 4 2over"), [1, 2, 3, 4, 1, 2], "2over")
+    eq(stack("0 ?dup 5 ?dup"), [0, 5, 5], "?dup")
+    eq(stack("1 2 3 depth"), [1, 2, 3, 3], "depth")
+    eq(stack("10 20 30 2 pick"), [10, 20, 30, 10], "pick")
+
+    // comparisons and logic; true is -1
+    eq(stack("1 1 = 1 2 = 0 0= 3 0< -3 0< 4 0>"), [-1, 0, -1, 0, -1, -1], "flags")
+    eq(stack("2 3 <= 3 3 >= 1 0<>"), [-1, -1, -1], "<= >= 0<>")
+    eq(stack("true false and true false or true true xor"), [0, -1, 0], "flag logic")
+    eq(stack("12 10 and 12 10 or 12 10 xor"), [8, 14, 6], "bitwise")
+    eq(stack("-1 255 and -16 15 or 0 invert 5 invert"), [255, -1, -1, -6], "bitwise with negatives")
+
+    // output
+    eq(out("72 emit 105 emit cr 3 spaces .\" ok\""), "Hi\n   ok", "emit cr spaces .\"")
+    eq(out(".\" two words, kept\""), "two words, kept", ".\" keeps spaces and commas")
+
+    // comments
+    eq(out("1 ( a comment ) 2 + . \\ the rest of the line\n3 ."), "3 3 ", "comments")
+
+    // definitions, recursion, exit, shadowing
+    eq(out(": sq dup * ; 7 sq ."), "49 ", "colon definition")
+    eq(out(": fact dup 1 > if dup 1- recurse * then ; 10 fact ."), "3628800 ", "recurse")
+    eq(out(": f 1 . exit 2 . ; f"), "1 ", "exit")
+    eq(out(": dup 99 ; dup ."), "99 ", "a definition shadows a built-in")
+    eq(out(": a 1 ; : a a 1 + ; a ."), "2 ", "a redefinition sees the old word")
+    eq(out("1 DUP Dup .S"), "<3> 1 1 1 ", "words are case-insensitive")
+
+    // loops
+    eq(out("5 0 do i . loop"), "0 1 2 3 4 ", "do loop")
+    eq(out("0 10 do i . -3 +loop"), "10 7 4 1 ", "+loop down")
+    eq(out("10 0 do i . 3 +loop"), "0 3 6 9 ", "+loop up")
+    eq(out("3 0 do 2 0 do j . i . loop loop"), "0 0 0 1 1 0 1 1 2 0 2 1 ", "nested i j")
+    eq(out("5 5 ?do i . loop .\" skipped\""), "skipped", "?do skips an empty range")
+    eq(out("10 0 do i dup . 3 = if leave then loop .\" out\""), "0 1 2 3 out", "leave")
+    eq(out(": first-big 10 0 do i 4 > if i unloop exit then loop -1 ; first-big ."), "5 ", "unloop exit")
+    eq(out("0 begin 1+ dup 5 = until ."), "5 ", "begin until")
+    eq(out("0 begin dup 3 < while dup . 1+ repeat drop"), "0 1 2 ", "begin while repeat")
+    eq(out(": countdown begin dup . 1- dup 0= if drop exit then again ; 3 countdown"), "3 2 1 ", "begin again with exit")
+
+    // variables and constants
+    eq(out("variable x 5 x ! x @ . 3 x +! x @ ."), "5 8 ", "variable @ ! +!")
+    eq(out("42 constant answer answer . answer 1+ ."), "42 43 ", "constant")
+
+    // a machine keeps its dictionary and stack between exec calls
+    let vm = forth()
+    eq(exec(vm, ": double 2 * ;")["ok"], true, "define on a machine")
+    eq(exec(vm, "21 double")["stack"], [42], "use it later")
+    eq(exec(vm, "1+ .")["output"], "43 ", "the stack carried over")
+    eq(exec(vm, ": broken 1 + ")["ok"], false, "an unfinished definition fails")
+    eq(exec(vm, "broken")["error"], "line 1: unknown word: broken", "and leaves nothing behind")
+    eq(exec(vm, "5 double .")["output"], "10 ", "the machine still works")
+    let ws = words(vm)
+    eq(ws[len(ws) - 1], "double", "words lists user definitions last")
+
+    // errors
+    eq(err("1 +"), "stack underflow in +", "underflow")
+    eq(err("1 0 /"), "division by zero in /", "division by zero")
+    eq(err("frob"), "line 1: unknown word: frob", "unknown word")
+    eq(err("1\n2\nfrob"), "line 3: unknown word: frob", "error line")
+    eq(err("1 if 2"), "line 1: unfinished if", "unfinished if")
+    eq(err("then"), "line 1: then without if", "then without if")
+    eq(err("; "), "line 1: ; outside a definition", "; outside")
+    eq(err(": a : b ;"), "line 1: : inside a definition of a", "nested :")
+    eq(err(".\" oops"), "line 1: unterminated .\" string", "unterminated string")
+    eq(err("( oops"), "line 1: unterminated ( comment", "unterminated comment")
+    eq(err("i"), "i outside a do loop", "i outside a loop")
+    eq(err("leave"), "line 1: leave outside a do loop", "leave outside a loop")
+    eq(err("99 @"), "@: address 99 is not a variable", "bad address")
+
+    // Int overflow is an error, not a crash
+    eq(run("9223372036854775807 1 +")["ok"], false, "overflow at run time")
+    eq(run("99999999999999999999")["ok"], false, "literal out of range")
+
+    // limits
+    let r = run_with("begin again", {"max_steps": 100})
+    eq(r["ok"], false, "infinite loop stops")
+    eq(r["steps"], 100, "steps counted")
+    eq(run_with(": deep recurse ; deep", {"max_depth": 50})["ok"], false, "runaway recursion stops")
+    eq(run_with("1 2 3 4 5", {"max_depth": 4})["ok"], false, "data stack limit")
+
+    // output before an error is kept
+    let p = run("1 . 2 . 0 0 / 3 .")
+    eq(p["output"], "1 2 ", "output before the error")
+
+    // eval throws
+    let threw = false
+    try {
+        eval("1 +")
+    } catch e {
+        threw = true
+    }
+    eq(threw, true, "eval throws")
+
+    print("all forth tests passed")
+}
+
+main()

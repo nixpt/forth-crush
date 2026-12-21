@@ -1,0 +1,13 @@
+[capsule]
+name        = "forth"
+version     = "0.1.0"
+description = "A small Forth in pure Crush (zero capabilities): colon definitions, recursion, if/else/then, do/?do/loop/+loop/leave, begin/until/while/repeat/again, variables, constants, and a machine that keeps its dictionary between calls."
+entry       = "src/forth.crush"
+language    = "crush"
+category    = "library"
+license     = "MIT OR Apache-2.0"
+platforms   = ["linux", "macos"]
+
+[capabilities]
+required = []
+optional = []

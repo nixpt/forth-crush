@@ -1,0 +1,1069 @@
+// forth.crush -- a small Forth in pure Crush (zero capabilities).
+//
+// Source is compiled in one pass into a flat code array (op kind + argument)
+// and then run by an inner interpreter with a data stack, a return stack and
+// a loop stack. Colon definitions, variables and constants live in a
+// dictionary that persists across exec() calls on the same machine, so a
+// REPL can feed it one line at a time.
+//
+//   forth()          a new machine
+//   exec(vm, src)    compile and run src on vm: {ok, output, stack, error, steps}
+//   run(src)         exec on a fresh machine
+//   run_with(src, o) run with options (max_steps, max_depth)
+//   eval(src)        the output string; throws on any error
+//   words(vm)        the words vm knows, built-ins first
+//
+// Words are case-insensitive. Integers are Crush Ints (64-bit, checked).
+// true is -1 and false is 0, as in standard Forth.
+
+// ---- op kinds -------------------------------------------------------------
+
+fn __k_lit() { return 0 }
+fn __k_prim() { return 1 }
+fn __k_call() { return 2 }
+fn __k_ret() { return 3 }
+fn __k_jmp() { return 4 }
+fn __k_jz() { return 5 }
+fn __k_do() { return 6 }
+fn __k_qdo() { return 7 }
+fn __k_loop() { return 8 }
+fn __k_ploop() { return 9 }
+fn __k_leave() { return 10 }
+fn __k_str() { return 11 }
+fn __k_const() { return 12 }
+fn __k_setconst() { return 13 }
+fn __k_halt() { return 14 }
+fn __k_unloop() { return 15 }
+
+// ---- built-in words -------------------------------------------------------
+// The index of a name in this list is its primitive id; __prim() dispatches
+// on the id.
+
+fn __prims() {
+    return ["+", "-", "*", "/", "mod", "/mod", "negate", "abs", "min", "max", "1+", "1-", "2*", "2/", "dup", "drop", "swap", "over", "rot", "-rot", "nip", "tuck", "2dup", "2drop", "2swap", "2over", "?dup", "depth", "pick", "=", "<>", "<", ">", "<=", ">=", "0=", "0<", "0>", "0<>", "and", "or", "xor", "invert", "true", "false", ".", ".s", "cr", "emit", "space", "spaces", "i", "j", "@", "!", "+!"]
+}
+
+// Words handled by the compiler rather than by a primitive.
+fn __compile_words() {
+    return [":", ";", "if", "else", "then", "do", "?do", "loop", "+loop", "leave", "unloop", "begin", "until", "again", "while", "repeat", "exit", "recurse", "variable", "constant", ".\"", "(", "\\"]
+}
+
+// The characters of s. `for ch in s` walks len(s) BYTES, so it fails on
+// multi-byte text; str.char_at is character-indexed.
+fn __chars(s) {
+    let out = []
+    let i = 0
+    while true {
+        let ch = str.char_at(s, i)
+        if ch == "" {
+            break
+        }
+        out.push(ch)
+        i = i + 1
+    }
+    return out
+}
+
+fn __has(m, k) {
+    return collections.includes(collections.keys(m), k)
+}
+
+fn __opt(m, k, dflt) {
+    if __has(m, k) {
+        return m[k]
+    }
+    return dflt
+}
+
+fn __index_of(arr, x) {
+    let i = 0
+    while i < len(arr) {
+        if arr[i] == x {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn __is_space(c) {
+    return c == " " || c == "\t" || c == "\n" || c == "\r"
+}
+
+// ---- numbers --------------------------------------------------------------
+
+fn __digit(c) {
+    let o = conv.ord(c)
+    if o >= 48 && o <= 57 {
+        return o - 48
+    }
+    return -1
+}
+
+fn __is_number(t) {
+    let cs = []
+    for c in __chars(t) {
+        cs.push(c)
+    }
+    let start = 0
+    if len(cs) > 0 && cs[0] == "-" {
+        start = 1
+    }
+    if start >= len(cs) {
+        return false
+    }
+    let i = start
+    while i < len(cs) {
+        if __digit(cs[i]) < 0 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Parse a token __is_number accepted. A literal outside the Int range is a
+// Crush overflow, which exec reports as a compile error.
+fn __to_int(t) {
+    let neg = false
+    let n = 0
+    for c in __chars(t) {
+        if c == "-" {
+            neg = true
+        } else if neg {
+            n = n * 10 - __digit(c)
+        } else {
+            n = n * 10 + __digit(c)
+        }
+    }
+    return n
+}
+
+// ---- bitwise and/or/xor on 64-bit two's complement Ints --------------------
+// Crush source has no bitwise operators, so this walks the 63 value bits and
+// treats the sign bit separately. Flags (0 and -1) take a fast path.
+
+fn __bit_low(x) {
+    if x >= 0 {
+        return x
+    }
+    return (x + 9223372036854775807) + 1
+}
+
+fn __bit_from(low, neg) {
+    if neg {
+        return (low - 9223372036854775807) - 1
+    }
+    return low
+}
+
+fn __bool_op(op, a, b) {
+    if op == "and" {
+        return a && b
+    }
+    if op == "or" {
+        return a || b
+    }
+    return a != b
+}
+
+fn __bitwise(op, a, b) {
+    if (a == 0 || a == -1) && (b == 0 || b == -1) {
+        if __bool_op(op, a == -1, b == -1) {
+            return -1
+        }
+        return 0
+    }
+    let la = __bit_low(a)
+    let lb = __bit_low(b)
+    let r = 0
+    let place = 1
+    let i = 0
+    while i < 63 {
+        let ba = la % 2
+        let bb = lb % 2
+        if __bool_op(op, ba == 1, bb == 1) {
+            r = r + place
+        }
+        la = la / 2
+        lb = lb / 2
+        if i < 62 {
+            place = place * 2
+        }
+        i = i + 1
+    }
+    return __bit_from(r, __bool_op(op, a < 0, b < 0))
+}
+
+// ---- the machine ----------------------------------------------------------
+
+pub fn forth() {
+    return {"kinds": [], "args": [], "dict": {}, "order": [], "mem": [], "stack": [], "max_steps": 1000000, "max_depth": 1024}
+}
+
+// What vm knows: the built-ins, the compiler words, then user definitions in
+// the order they were defined.
+pub fn words(vm) {
+    let out = []
+    for w in __prims() {
+        out.push(w)
+    }
+    for w in __compile_words() {
+        out.push(w)
+    }
+    for w in vm["order"] {
+        out.push(w)
+    }
+    return out
+}
+
+// ---- tokenizer ------------------------------------------------------------
+// Returns {ok, toks, kinds, lines, error}. kinds: "word" or "string" (the
+// text of a ." literal). Comments ( ... ) and \ ... are dropped here.
+
+fn __tokenize(src) {
+    let cs = []
+    for c in __chars(src) {
+        cs.push(c)
+    }
+    let n = len(cs)
+    let toks = []
+    let tkinds = []
+    let tlines = []
+    let line = 1
+    let i = 0
+    while i < n {
+        let c = cs[i]
+        if __is_space(c) {
+            if c == "\n" {
+                line = line + 1
+            }
+            i = i + 1
+            continue
+        }
+        let start_line = line
+        let word = []
+        while i < n && !__is_space(cs[i]) {
+            word.push(cs[i])
+            i = i + 1
+        }
+        let w = str.join(word, "")
+        let lw = str.to_lower(w)
+        if lw == "\\" {
+            while i < n && cs[i] != "\n" {
+                i = i + 1
+            }
+        } else if lw == "(" {
+            let closed = false
+            while i < n {
+                if cs[i] == "\n" {
+                    line = line + 1
+                }
+                if cs[i] == ")" {
+                    closed = true
+                    i = i + 1
+                    break
+                }
+                i = i + 1
+            }
+            if !closed {
+                return {"ok": false, "error": "line " + start_line + ": unterminated ( comment"}
+            }
+        } else if lw == ".\"" {
+            // ." text"  -- skip the one space after ." then read up to "
+            if i < n {
+                i = i + 1
+            }
+            let text = []
+            let closed = false
+            while i < n {
+                if cs[i] == "\"" {
+                    closed = true
+                    i = i + 1
+                    break
+                }
+                if cs[i] == "\n" {
+                    line = line + 1
+                }
+                text.push(cs[i])
+                i = i + 1
+            }
+            if !closed {
+                return {"ok": false, "error": "line " + start_line + ": unterminated .\" string"}
+            }
+            toks.push(str.join(text, ""))
+            tkinds.push("string")
+            tlines.push(start_line)
+        } else if len(word) >= 3 && word[0] == "." && word[1] == "\"" && word[len(word) - 1] == "\"" {
+            // the one-word form ."text" from the awesome-crush demo
+            toks.push(str.join(word[2:len(word) - 1], ""))
+            tkinds.push("string")
+            tlines.push(start_line)
+        } else {
+            toks.push(lw)
+            tkinds.push("word")
+            tlines.push(start_line)
+        }
+    }
+    return {"ok": true, "toks": toks, "kinds": tkinds, "lines": tlines, "error": ""}
+}
+
+// ---- compiler -------------------------------------------------------------
+
+fn __emit(vm, kind, arg) {
+    vm["kinds"].push(kind)
+    vm["args"].push(arg)
+    return len(vm["kinds"]) - 1
+}
+
+fn __here(vm) {
+    return len(vm["kinds"])
+}
+
+fn __patch(vm, at, arg) {
+    vm["args"][at] = arg
+}
+
+fn __cerr(line, msg) {
+    return {"ok": false, "error": "line " + line + ": " + msg}
+}
+
+// Compile src onto the end of vm's code. Returns {ok, start, error,
+// new_defs}. New definitions are recorded in new_defs and only become
+// visible (to later lines, and to later words in this source) at their `;`.
+fn __compile(vm, src) {
+    let tk = __tokenize(src)
+    if !tk["ok"] {
+        return {"ok": false, "error": tk["error"]}
+    }
+    let toks = tk["toks"]
+    let tkinds = tk["kinds"]
+    let tlines = tk["lines"]
+    let prims = __prims()
+    let dict = vm["dict"]
+
+    let start = __here(vm)
+    let cs = []          // control stack: {t, a, leaves}
+    let in_def = false
+    let def_name = ""
+    let def_start = 0
+    let def_skip = 0     // the jmp over the body in the main stream
+    let def_cs_depth = 0
+    let new_defs = []
+
+    let n = len(toks)
+    let i = 0
+    while i < n {
+        let t = toks[i]
+        let line = tlines[i]
+
+        if tkinds[i] == "string" {
+            __emit(vm, __k_str(), t)
+            i = i + 1
+            continue
+        }
+
+        if t == ":" {
+            if in_def {
+                return __cerr(line, ": inside a definition of " + def_name)
+            }
+            if i + 1 >= n || tkinds[i + 1] != "word" {
+                return __cerr(line, ": needs a name")
+            }
+            def_name = toks[i + 1]
+            if __is_number(def_name) {
+                return __cerr(line, "cannot define a number: " + def_name)
+            }
+            in_def = true
+            def_skip = __emit(vm, __k_jmp(), -1)
+            def_start = __here(vm)
+            def_cs_depth = len(cs)
+            i = i + 2
+            continue
+        }
+        if t == ";" {
+            if !in_def {
+                return __cerr(line, "; outside a definition")
+            }
+            if len(cs) != def_cs_depth {
+                return __cerr(line, "unfinished " + cs[len(cs) - 1]["t"] + " in " + def_name)
+            }
+            __emit(vm, __k_ret(), 0)
+            __patch(vm, def_skip, __here(vm))
+            dict[def_name] = {"type": "colon", "addr": def_start}
+            new_defs.push(def_name)
+            in_def = false
+            i = i + 1
+            continue
+        }
+        if t == "exit" {
+            if !in_def {
+                return __cerr(line, "exit outside a definition")
+            }
+            __emit(vm, __k_ret(), 0)
+            i = i + 1
+            continue
+        }
+        if t == "recurse" {
+            if !in_def {
+                return __cerr(line, "recurse outside a definition")
+            }
+            __emit(vm, __k_call(), def_start)
+            i = i + 1
+            continue
+        }
+        if t == "variable" || t == "constant" {
+            if in_def {
+                return __cerr(line, t + " inside a definition")
+            }
+            if i + 1 >= n || tkinds[i + 1] != "word" {
+                return __cerr(line, t + " needs a name")
+            }
+            let name = toks[i + 1]
+            let cell = len(vm["mem"])
+            vm["mem"].push(0)
+            if t == "variable" {
+                dict[name] = {"type": "variable", "addr": cell}
+            } else {
+                __emit(vm, __k_setconst(), cell)
+                dict[name] = {"type": "constant", "addr": cell}
+            }
+            new_defs.push(name)
+            i = i + 2
+            continue
+        }
+
+        // control flow
+        if t == "if" {
+            cs.push({"t": "if", "a": __emit(vm, __k_jz(), -1), "leaves": []})
+            i = i + 1
+            continue
+        }
+        if t == "else" {
+            if len(cs) == 0 || cs[len(cs) - 1]["t"] != "if" {
+                return __cerr(line, "else without if")
+            }
+            let top = cs[len(cs) - 1]
+            let j = __emit(vm, __k_jmp(), -1)
+            __patch(vm, top["a"], __here(vm))
+            top["t"] = "else"
+            top["a"] = j
+            i = i + 1
+            continue
+        }
+        if t == "then" {
+            if len(cs) == 0 || (cs[len(cs) - 1]["t"] != "if" && cs[len(cs) - 1]["t"] != "else") {
+                return __cerr(line, "then without if")
+            }
+            let top = cs.pop()
+            __patch(vm, top["a"], __here(vm))
+            i = i + 1
+            continue
+        }
+        if t == "do" || t == "?do" {
+            let at = 0
+            if t == "do" {
+                at = __emit(vm, __k_do(), 0)
+            } else {
+                at = __emit(vm, __k_qdo(), -1)
+            }
+            cs.push({"t": "do", "a": at, "leaves": []})
+            i = i + 1
+            continue
+        }
+        if t == "loop" || t == "+loop" {
+            if len(cs) == 0 || cs[len(cs) - 1]["t"] != "do" {
+                return __cerr(line, t + " without do")
+            }
+            let top = cs.pop()
+            let kind = __k_loop()
+            if t == "+loop" {
+                kind = __k_ploop()
+            }
+            __emit(vm, kind, top["a"] + 1)
+            let after = __here(vm)
+            if vm["kinds"][top["a"]] == __k_qdo() {
+                __patch(vm, top["a"], after)
+            }
+            for l in top["leaves"] {
+                __patch(vm, l, after)
+            }
+            i = i + 1
+            continue
+        }
+        if t == "leave" || t == "unloop" {
+            // find the innermost do on the control stack
+            let k = len(cs) - 1
+            while k >= 0 && cs[k]["t"] != "do" {
+                k = k - 1
+            }
+            if k < 0 || (in_def && k < def_cs_depth) {
+                return __cerr(line, t + " outside a do loop")
+            }
+            if t == "leave" {
+                cs[k]["leaves"].push(__emit(vm, __k_leave(), -1))
+            } else {
+                __emit(vm, __k_unloop(), 0)
+            }
+            i = i + 1
+            continue
+        }
+        if t == "begin" {
+            cs.push({"t": "begin", "a": __here(vm), "leaves": []})
+            i = i + 1
+            continue
+        }
+        if t == "until" || t == "again" {
+            if len(cs) == 0 || cs[len(cs) - 1]["t"] != "begin" {
+                return __cerr(line, t + " without begin")
+            }
+            let top = cs.pop()
+            if t == "until" {
+                __emit(vm, __k_jz(), top["a"])
+            } else {
+                __emit(vm, __k_jmp(), top["a"])
+            }
+            i = i + 1
+            continue
+        }
+        if t == "while" {
+            if len(cs) == 0 || cs[len(cs) - 1]["t"] != "begin" {
+                return __cerr(line, "while without begin")
+            }
+            let top = cs[len(cs) - 1]
+            top["t"] = "while"
+            top["leaves"].push(__emit(vm, __k_jz(), -1))
+            i = i + 1
+            continue
+        }
+        if t == "repeat" {
+            if len(cs) == 0 || cs[len(cs) - 1]["t"] != "while" {
+                return __cerr(line, "repeat without begin ... while")
+            }
+            let top = cs.pop()
+            __emit(vm, __k_jmp(), top["a"])
+            __patch(vm, top["leaves"][0], __here(vm))
+            i = i + 1
+            continue
+        }
+
+        // user words (checked before built-ins, so a definition can shadow one)
+        if __has(dict, t) {
+            let d = dict[t]
+            if d["type"] == "colon" {
+                __emit(vm, __k_call(), d["addr"])
+            } else if d["type"] == "variable" {
+                __emit(vm, __k_lit(), d["addr"])
+            } else {
+                __emit(vm, __k_const(), d["addr"])
+            }
+            i = i + 1
+            continue
+        }
+        let p = __index_of(prims, t)
+        if p >= 0 {
+            __emit(vm, __k_prim(), p)
+            i = i + 1
+            continue
+        }
+        if __is_number(t) {
+            __emit(vm, __k_lit(), __to_int(t))
+            i = i + 1
+            continue
+        }
+        return __cerr(line, "unknown word: " + t)
+    }
+
+    if in_def {
+        return __cerr(tlines[n - 1], "unfinished definition of " + def_name + " (missing ;)")
+    }
+    if len(cs) > 0 {
+        return __cerr(tlines[n - 1], "unfinished " + cs[len(cs) - 1]["t"])
+    }
+    __emit(vm, __k_halt(), 0)
+    return {"ok": true, "start": start, "error": "", "new_defs": new_defs}
+}
+
+// ---- inner interpreter ----------------------------------------------------
+
+fn __pop(st) {
+    if len(st) == 0 {
+        throw "stack underflow"
+    }
+    return st.pop()
+}
+
+fn __need(st, k, word) {
+    if len(st) < k {
+        throw "stack underflow in " + word
+    }
+}
+
+fn __fmt_stack(st) {
+    let parts = ["<" + len(st) + ">"]
+    for v in st {
+        parts.push("" + v)
+    }
+    return str.join(parts, " ") + " "
+}
+
+fn __flag(b) {
+    if b {
+        return -1
+    }
+    return 0
+}
+
+// Run one primitive; output goes to out.
+fn __prim(id, st, out, idx, mem, names) {
+    let w = names[id]
+
+    // arithmetic: + - * / mod /mod negate abs min max 1+ 1- 2* 2/
+    if id == 6 || id == 7 || (id >= 10 && id <= 13) {
+        __need(st, 1, w)
+        let a = st.pop()
+        if id == 6 {
+            st.push(0 - a)
+        } else if id == 7 {
+            if a < 0 {
+                st.push(0 - a)
+            } else {
+                st.push(a)
+            }
+        } else if id == 10 {
+            st.push(a + 1)
+        } else if id == 11 {
+            st.push(a - 1)
+        } else if id == 12 {
+            st.push(a * 2)
+        } else if a >= 0 || a % 2 == 0 {
+            // 2/ is an arithmetic shift: floor division by 2
+            st.push(a / 2)
+        } else {
+            st.push((a - 1) / 2)
+        }
+        return null
+    }
+    if id <= 9 {
+        __need(st, 2, w)
+        let b = st.pop()
+        let a = st.pop()
+        if id == 0 {
+            st.push(a + b)
+        } else if id == 1 {
+            st.push(a - b)
+        } else if id == 2 {
+            st.push(a * b)
+        } else if id == 8 {
+            if a < b {
+                st.push(a)
+            } else {
+                st.push(b)
+            }
+        } else if id == 9 {
+            if a > b {
+                st.push(a)
+            } else {
+                st.push(b)
+            }
+        } else {
+            if b == 0 {
+                throw "division by zero in " + w
+            }
+            if id == 3 {
+                st.push(a / b)
+            } else if id == 4 {
+                st.push(a % b)
+            } else {
+                st.push(a % b)
+                st.push(a / b)
+            }
+        }
+        return null
+    }
+
+    // stack: dup drop swap over rot -rot nip tuck 2dup 2drop 2swap 2over ?dup depth pick
+    if id == 14 {
+        __need(st, 1, w)
+        st.push(st[len(st) - 1])
+        return null
+    }
+    if id == 15 {
+        __need(st, 1, w)
+        st.pop()
+        return null
+    }
+    if id == 16 {
+        __need(st, 2, w)
+        let b = st.pop()
+        let a = st.pop()
+        st.push(b)
+        st.push(a)
+        return null
+    }
+    if id == 17 {
+        __need(st, 2, w)
+        st.push(st[len(st) - 2])
+        return null
+    }
+    if id == 18 || id == 19 {
+        __need(st, 3, w)
+        let c = st.pop()
+        let b = st.pop()
+        let a = st.pop()
+        if id == 18 {
+            st.push(b)
+            st.push(c)
+            st.push(a)
+        } else {
+            st.push(c)
+            st.push(a)
+            st.push(b)
+        }
+        return null
+    }
+    if id == 20 || id == 21 {
+        __need(st, 2, w)
+        let b = st.pop()
+        let a = st.pop()
+        if id == 20 {
+            st.push(b)
+        } else {
+            st.push(b)
+            st.push(a)
+            st.push(b)
+        }
+        return null
+    }
+    if id == 22 {
+        __need(st, 2, w)
+        st.push(st[len(st) - 2])
+        st.push(st[len(st) - 2])
+        return null
+    }
+    if id == 23 {
+        __need(st, 2, w)
+        st.pop()
+        st.pop()
+        return null
+    }
+    if id == 24 {
+        __need(st, 4, w)
+        let d = st.pop()
+        let c = st.pop()
+        let b = st.pop()
+        let a = st.pop()
+        st.push(c)
+        st.push(d)
+        st.push(a)
+        st.push(b)
+        return null
+    }
+    if id == 25 {
+        __need(st, 4, w)
+        st.push(st[len(st) - 4])
+        st.push(st[len(st) - 4])
+        return null
+    }
+    if id == 26 {
+        __need(st, 1, w)
+        if st[len(st) - 1] != 0 {
+            st.push(st[len(st) - 1])
+        }
+        return null
+    }
+    if id == 27 {
+        st.push(len(st))
+        return null
+    }
+    if id == 28 {
+        __need(st, 1, w)
+        let k = st.pop()
+        if k < 0 || k >= len(st) {
+            throw "pick: index " + k + " out of range (depth " + len(st) + ")"
+        }
+        st.push(st[len(st) - 1 - k])
+        return null
+    }
+
+    // comparisons: = <> < > <= >= 0= 0< 0> 0<>
+    if id >= 35 && id <= 38 {
+        __need(st, 1, w)
+        let a = st.pop()
+        if id == 35 {
+            st.push(__flag(a == 0))
+        } else if id == 36 {
+            st.push(__flag(a < 0))
+        } else if id == 37 {
+            st.push(__flag(a > 0))
+        } else {
+            st.push(__flag(a != 0))
+        }
+        return null
+    }
+    if id >= 29 && id <= 34 {
+        __need(st, 2, w)
+        let b = st.pop()
+        let a = st.pop()
+        if id == 29 {
+            st.push(__flag(a == b))
+        } else if id == 30 {
+            st.push(__flag(a != b))
+        } else if id == 31 {
+            st.push(__flag(a < b))
+        } else if id == 32 {
+            st.push(__flag(a > b))
+        } else if id == 33 {
+            st.push(__flag(a <= b))
+        } else {
+            st.push(__flag(a >= b))
+        }
+        return null
+    }
+
+    // logic: and or xor invert true false
+    if id >= 39 && id <= 41 {
+        __need(st, 2, w)
+        let b = st.pop()
+        let a = st.pop()
+        st.push(__bitwise(w, a, b))
+        return null
+    }
+    if id == 42 {
+        __need(st, 1, w)
+        st.push(-1 - st.pop())
+        return null
+    }
+    if id == 43 {
+        st.push(-1)
+        return null
+    }
+    if id == 44 {
+        st.push(0)
+        return null
+    }
+
+    // output: . .s cr emit space spaces
+    if id == 45 {
+        __need(st, 1, w)
+        out.push("" + st.pop() + " ")
+        return null
+    }
+    if id == 46 {
+        out.push(__fmt_stack(st))
+        return null
+    }
+    if id == 47 {
+        out.push("\n")
+        return null
+    }
+    if id == 48 {
+        __need(st, 1, w)
+        let c = st.pop()
+        if c < 0 || c > 1114111 {
+            throw "emit: " + c + " is not a character code"
+        }
+        out.push(conv.chr(c))
+        return null
+    }
+    if id == 49 {
+        out.push(" ")
+        return null
+    }
+    if id == 50 {
+        __need(st, 1, w)
+        let k = st.pop()
+        let s = 0
+        while s < k {
+            out.push(" ")
+            s = s + 1
+        }
+        return null
+    }
+
+    // loop indices: i j
+    if id == 51 || id == 52 {
+        let depth = id - 50
+        if len(idx) < depth {
+            throw w + " outside a do loop"
+        }
+        st.push(idx[len(idx) - depth])
+        return null
+    }
+
+    // memory: @ ! +!
+    __need(st, 1, w)
+    let addr = st.pop()
+    if addr < 0 || addr >= len(mem) {
+        throw w + ": address " + addr + " is not a variable"
+    }
+    if id == 53 {
+        st.push(mem[addr])
+        return null
+    }
+    __need(st, 1, w)
+    let v = st.pop()
+    if id == 54 {
+        mem[addr] = v
+    } else {
+        mem[addr] = mem[addr] + v
+    }
+    return null
+}
+
+// Returns {steps, error}. The data stack is vm["stack"], changed in place.
+fn __execute(vm, start, out) {
+    let kinds = vm["kinds"]
+    let args = vm["args"]
+    let mem = vm["mem"]
+    let st = vm["stack"]
+    let names = __prims()
+    let max_steps = vm["max_steps"]
+    let max_depth = vm["max_depth"]
+    let rs = []
+    let lim = []
+    let idx = []
+    let steps = 0
+    let pc = start
+    let err = ""
+    try {
+        while true {
+            if steps >= max_steps {
+                throw "step limit reached (" + max_steps + " steps)"
+            }
+            steps = steps + 1
+            let k = kinds[pc]
+            let a = args[pc]
+            if k == 1 {
+                __prim(a, st, out, idx, mem, names)
+                if len(st) > max_depth {
+                    throw "stack overflow (max_depth " + max_depth + ")"
+                }
+                pc = pc + 1
+            } else if k == 0 {
+                st.push(a)
+                if len(st) > max_depth {
+                    throw "stack overflow (max_depth " + max_depth + ")"
+                }
+                pc = pc + 1
+            } else if k == 2 {
+                if len(rs) >= max_depth {
+                    throw "return stack overflow (max_depth " + max_depth + ")"
+                }
+                rs.push(pc + 1)
+                pc = a
+            } else if k == 3 {
+                pc = rs.pop()
+            } else if k == 5 {
+                if __pop(st) == 0 {
+                    pc = a
+                } else {
+                    pc = pc + 1
+                }
+            } else if k == 4 {
+                pc = a
+            } else if k == 8 || k == 9 {
+                let step = 1
+                if k == 9 {
+                    step = __pop(st)
+                }
+                let top = len(idx) - 1
+                let old = idx[top] - lim[top]
+                let nw = old + step
+                idx[top] = idx[top] + step
+                if (old < 0 && nw >= 0) || (old >= 0 && nw < 0) {
+                    idx.pop()
+                    lim.pop()
+                    pc = pc + 1
+                } else {
+                    pc = a
+                }
+            } else if k == 6 || k == 7 {
+                __need(st, 2, "do")
+                let s = st.pop()
+                let l = st.pop()
+                if k == 7 && s == l {
+                    pc = a
+                } else {
+                    lim.push(l)
+                    idx.push(s)
+                    pc = pc + 1
+                }
+            } else if k == 10 {
+                idx.pop()
+                lim.pop()
+                pc = a
+            } else if k == 15 {
+                idx.pop()
+                lim.pop()
+                pc = pc + 1
+            } else if k == 11 {
+                out.push(a)
+                pc = pc + 1
+            } else if k == 12 {
+                st.push(mem[a])
+                pc = pc + 1
+            } else if k == 13 {
+                mem[a] = __pop(st)
+                pc = pc + 1
+            } else {
+                // halt
+                break
+            }
+        }
+    } catch e {
+        err = "" + e
+    }
+    return {"steps": steps, "error": err}
+}
+
+// ---- entry points ---------------------------------------------------------
+
+// Compile and run src on vm. The data stack and the dictionary carry over to
+// the next exec; a compile error leaves vm as it was.
+pub fn exec(vm, src) {
+    let code_len = len(vm["kinds"])
+    let dict_before = collections.merge({}, vm["dict"])
+    let c = {}
+    try {
+        c = __compile(vm, src)
+    } catch e {
+        c = {"ok": false, "error": "" + e}
+    }
+    if !c["ok"] {
+        vm["kinds"] = vm["kinds"][0:code_len]
+        vm["args"] = vm["args"][0:code_len]
+        vm["dict"] = dict_before
+        return {"ok": false, "output": "", "stack": vm["stack"][0:len(vm["stack"])], "error": c["error"], "steps": 0}
+    }
+    for w in c["new_defs"] {
+        if __index_of(vm["order"], w) < 0 {
+            vm["order"].push(w)
+        }
+    }
+    let out = []
+    let r = __execute(vm, c["start"], out)
+    return {"ok": r["error"] == "", "output": str.join(out, ""), "stack": vm["stack"][0:len(vm["stack"])], "error": r["error"], "steps": r["steps"]}
+}
+
+pub fn run(src) {
+    return exec(forth(), src)
+}
+
+// Options: max_steps (default 1000000 inner-interpreter steps) and max_depth
+// (default 1024, for the data stack and the return stack).
+pub fn run_with(src, opts) {
+    let vm = forth()
+    vm["max_steps"] = __opt(opts, "max_steps", vm["max_steps"])
+    vm["max_depth"] = __opt(opts, "max_depth", vm["max_depth"])
+    return exec(vm, src)
+}
+
+// The output of src on a fresh machine; throws on any error.
+pub fn eval(src) {
+    let r = run(src)
+    if !r["ok"] {
+        throw "forth: " + r["error"]
+    }
+    return r["output"]
+}
