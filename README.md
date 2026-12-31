@@ -90,7 +90,7 @@ Checks that `src/forth.crush` needs no capabilities, runs the unit tests (the
 demo's five programs, every word, definitions and recursion, each loop form,
 variables and constants, a machine across several `exec` calls, rollback on a
 compile error, every error message, overflow and the limits) and
-`crush-pkg check`. CI runs the same script on Crush 0.13.0.
+`crush-pkg check`. CI runs the same script on Crush 0.16.0.
 
 ## License
 
